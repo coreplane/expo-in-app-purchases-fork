@@ -215,7 +215,7 @@ RCT_EXPORT_METHOD(disconnectAsync:(RCTPromiseResolveBlock)resolve rejecter:(RCTP
           NSDictionary *response = [self formatResults:@[] withResponseCode:USER_CANCELED];
           [self sendEventWithName:kEXPurchasesUpdatedEventName body:response];
         } else {
-          NSDictionary *response = [self formatResults:transaction.error.code];
+          NSDictionary *response = [self formatResultsVerbose:transaction.error];
           [self sendEventWithName:kEXPurchasesUpdatedEventName body:response];
         }
 
@@ -381,7 +381,7 @@ RCT_EXPORT_METHOD(disconnectAsync:(RCTPromiseResolveBlock)resolve rejecter:(RCTP
            @"responseCode": @(ERROR),
            @"errorCode": @(convertedErrorCode),
            @"iosErrorCode": @(error.code),
-           @"errorDescription": [error.localizedDescription copy],
+           @"errorDescription": [error.localizedDescription copy] ?: @"",
            };
 }
 
