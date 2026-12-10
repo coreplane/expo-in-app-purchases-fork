@@ -39,7 +39,13 @@ public class InAppPurchasesModule extends ReactContextBaseJavaModule {
   public void connectAsync(final Promise promise) {
     Activity activity = getCurrentActivity();
     if (activity == null) {
+      // BADUKPOP-7T4: JS can call this before MainActivity has resumed, or after it was destroyed
+      // while the process lives on. Without this return we fell through to
+      // BillingClient.newBuilder(null).build(), which throws IllegalArgumentException ("Please
+      // provide a valid Context.") on the native modules thread and crashes the whole app. The JS
+      // IAPDriver treats E_ACTIVITY_UNAVAILABLE as transient and retries.
       promise.reject("E_ACTIVITY_UNAVAILABLE", "Activity is not available");
+      return;
     }
     mBillingManager = new BillingManager(activity, this);
     mBillingManager.startConnection(promise);
