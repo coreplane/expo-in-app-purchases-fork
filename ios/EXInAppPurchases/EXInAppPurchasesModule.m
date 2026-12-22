@@ -25,6 +25,9 @@ static const int DEFERRED = 3;
 
 RCT_EXPORT_MODULE(ExpoInAppPurchases);
 
+// Serialize bridge calls with StoreKit callbacks and request cancellation.
+- (dispatch_queue_t)methodQueue { return dispatch_get_main_queue(); }
+
 - (NSArray<NSString *> *)supportedEvents
 {
   return @[kEXPurchasesUpdatedEventName];
@@ -49,8 +52,9 @@ RCT_EXPORT_METHOD(connectAsync:(RCTPromiseResolveBlock)resolve rejecter:(RCTProm
 
 RCT_EXPORT_METHOD(getProductsAsync:(NSArray *)productIDs resolve:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
-  [self setPromise:kEXQueryPurchasableKey resolve:resolve reject:reject];
-  [self requestProducts:productIDs];
+  if ([self setPromise:kEXQueryPurchasableKey resolve:resolve reject:reject]) {
+    [self requestProducts:productIDs];
+  }
 }
 
 RCT_EXPORT_METHOD(purchaseItemAsync:(NSString *)productIdToPurchase replace:(NSDictionary *)details resolve:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
@@ -96,6 +100,12 @@ RCT_EXPORT_METHOD(getPurchaseHistoryAsync:(RCTPromiseResolveBlock)resolve reject
 
 RCT_EXPORT_METHOD(disconnectAsync:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject)
 {
+  if (_request) {
+    _request.delegate = nil;
+    [_request cancel];
+    _request = nil;
+    [self rejectPromise:kEXQueryPurchasableKey code:@"E_PRODUCT_CANCELLED" message:@"Product request cancelled" error:nil];
+  }
   [[SKPaymentQueue defaultQueue] removeTransactionObserver:self];
   resolve(nil);
 }
@@ -124,8 +134,17 @@ RCT_EXPORT_METHOD(disconnectAsync:(RCTPromiseResolveBlock)resolve rejecter:(RCTP
 
 # pragma mark - StoreKit Transaction Observer Methods
 
+- (void)request:(SKRequest *)request didFailWithError:(NSError *)error
+{
+  if (request != _request) return;
+  _request = nil;
+  [self rejectPromise:kEXQueryPurchasableKey code:@"E_PRODUCT_REQUEST" message:error.localizedDescription error:error];
+}
+
 - (void)productsRequest:(SKProductsRequest *)request didReceiveResponse:(SKProductsResponse *)response
 {
+  if (request != _request) return;
+  _request = nil;
   NSMutableArray *result = [NSMutableArray array];
   [_cachedProducts removeAllObjects];
 
