@@ -29,6 +29,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import android.os.Handler;
+import android.os.Looper;
 import java.util.Set;
 
 import androidx.annotation.NonNull;
@@ -111,19 +114,45 @@ public class BillingManager implements PurchasesUpdatedListener {
         mBillingUpdatesListener.onBillingClientSetupFinished();
         promise.resolve(null);
       }
-    });
+    }, promise, true);
   }
 
-  public void startServiceConnection(final Runnable executeOnSuccess) {
+  private void failSetup(Promise promise, boolean initial) {
+    if (promises.get(ACKNOWLEDGING_PURCHASE) == promise) {
+      promises.remove(ACKNOWLEDGING_PURCHASE);
+    }
+    // endConnection permanently closes the client. A failed service
+    // reconnect must leave it reusable for the next purchase.
+    if (initial) destroy();
+  }
+
+  private void startServiceConnection(final Runnable executeOnSuccess, final Promise promise, final boolean initial) {
+    // Play may never complete setup. Ignore callbacks after the deadline so a
+    // stale connection cannot run a purchase or settle the next request.
+    final AtomicBoolean settled = new AtomicBoolean();
+    final Handler handler = new Handler(Looper.getMainLooper());
+    final Runnable timeout = () -> {
+      if (settled.compareAndSet(false, true)) {
+        failSetup(promise, initial);
+        promise.reject("E_BILLING_TIMEOUT", "Billing setup timed out");
+      }
+    };
+    handler.postDelayed(timeout, 15000);
     mBillingClient.startConnection(new BillingClientStateListener() {
       @Override
       public void onBillingSetupFinished(@NonNull BillingResult billingResult) {
+        if (!settled.compareAndSet(false, true)) return;
+        handler.removeCallbacks(timeout);
         final int responseCode = billingResult.getResponseCode();
         if (responseCode == BillingResponseCode.OK) {
           mIsServiceConnected = true;
           if (executeOnSuccess != null) {
             executeOnSuccess.run();
           }
+        } else {
+          failSetup(promise, initial);
+          promise.reject(responseCode == BillingResponseCode.BILLING_UNAVAILABLE
+              ? "E_BILLING_UNAVAILABLE" : "E_BILLING_SETUP", "Billing setup failed: " + responseCode);
         }
         mBillingClientResponseCode = responseCode;
       }
@@ -184,7 +213,7 @@ public class BillingManager implements PurchasesUpdatedListener {
       }
     };
 
-    executeServiceRequest(purchaseFlowRequest);
+    executeServiceRequest(purchaseFlowRequest, promise);
   }
 
   public Context getContext() {
@@ -239,13 +268,16 @@ public class BillingManager implements PurchasesUpdatedListener {
       return;
     }
     promises.put(ACKNOWLEDGING_PURCHASE, promise);
-    mTokensToBeConsumed.add(purchaseToken);
 
     // Generating Consume Response listener
     final ConsumeResponseListener onConsumeListener = new ConsumeResponseListener() {
       @Override
       public void onConsumeResponse(@NonNull BillingResult billingResult, @NonNull String purchaseToken) {
-        // If billing service was disconnected, we try to reconnect 1 time
+        // Only deduplicate confirmed consumption. A failed setup or
+        // consume must leave the token eligible for a later attempt.
+        if (billingResult.getResponseCode() == BillingResponseCode.OK) {
+          mTokensToBeConsumed.add(purchaseToken);
+        }
         mBillingUpdatesListener.onConsumeFinished(purchaseToken, billingResult);
       }
     };
@@ -263,7 +295,7 @@ public class BillingManager implements PurchasesUpdatedListener {
       }
     };
 
-    executeServiceRequest(consumeRequest);
+    executeServiceRequest(consumeRequest, promise);
   }
 
   /**
@@ -309,7 +341,7 @@ public class BillingManager implements PurchasesUpdatedListener {
       }
     };
 
-    executeServiceRequest(queryToExecute);
+    executeServiceRequest(queryToExecute, promise);
   }
 
   public static WritableMap formatResponseToWritableMap(BillingResult billingResult, ArrayList<WritableMap> results) {
@@ -477,7 +509,7 @@ public class BillingManager implements PurchasesUpdatedListener {
     return billingResults.iterator().next();
   }
 
-  public void queryProductDetailsAsync(final List<String> skuList,
+  public void queryProductDetailsAsync(final List<String> skuList, final Promise promise,
                                        final ProductDetailsResponseListener listener) {
     // Creating a runnable from the request to use it inside our connection retry policy below
     Runnable queryRequest = new Runnable() {
@@ -541,11 +573,11 @@ public class BillingManager implements PurchasesUpdatedListener {
       }
     };
 
-    executeServiceRequest(queryRequest);
+    executeServiceRequest(queryRequest, promise);
   }
 
   public void queryPurchasableItems(List<String> itemList, final Promise promise) {
-    queryProductDetailsAsync(itemList,
+    queryProductDetailsAsync(itemList, promise,
       new ProductDetailsResponseListener() {
         @Override
         public void onProductDetailsResponse(@NonNull BillingResult billingResult, @NonNull QueryProductDetailsResult productDetailsResult) {
@@ -569,12 +601,12 @@ public class BillingManager implements PurchasesUpdatedListener {
     );
   }
 
-  private void executeServiceRequest(Runnable runnable) {
+  private void executeServiceRequest(Runnable runnable, Promise promise) {
     if (mIsServiceConnected) {
       runnable.run();
     } else {
       // If billing service was disconnected, we try to reconnect 1 time.
-      startServiceConnection(runnable);
+      startServiceConnection(runnable, promise, false);
     }
   }
 
@@ -582,10 +614,8 @@ public class BillingManager implements PurchasesUpdatedListener {
    * Clear the resources
    */
   public void destroy() {
-    if (mBillingClient != null && mBillingClient.isReady()) {
-      mBillingClient.endConnection();
-      mBillingClient = null;
-    }
+    mIsServiceConnected = false;
+    mBillingClient.endConnection();
   }
 
 }
